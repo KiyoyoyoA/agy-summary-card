@@ -1,0 +1,11 @@
+{
+  "agy-summary-card-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/on-stop.mjs",
+        "timeout": 3
+      }
+    ]
+  }
+}
