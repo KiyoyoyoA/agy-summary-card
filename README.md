@@ -8,15 +8,20 @@
 
 - **零 npm 依赖 · 纯原生 Node.js**：无需 `npm install`，不依赖第三方前端构建链，单个零构建 HTML 设置面板 + 原生 Node.js MCP 服务与后台引擎即可直接运行。
 - **独立运行 · 不改客户端核心**：通过 Antigravity `Stop` 钩子与本地 CDP 调试端口自主注入与热更新，不依赖第三方皮肤补丁插槽，卸载即彻底恢复原状。
-- **静默增量提炼 · 自动省流**：
-  - 默认搭载 **Gemini 3.8 Flash**（低思考档 `thinkingLevel: "LOW"`），同时支持切换 `Gemini 3.6 Flash` / `Gemini 3.5 Flash-Lite`；
+- **静默增量提炼 · 双轨智能省流**：
+  - 日常摘要支持 **Gemini 4 Hydrogen** / **Gemini 3.8 Flash**（低思考档 `thinkingLevel: "LOW"`）/ `Gemini 3.6 Flash` / `Gemini 3.5 Flash-Lite`；
   - 仅在主对话产生实质新进展时触发增量更新，自动过滤短寒暄、45 秒高频冷却及子代理（Subagent）后台会话；
   - 读取 `transcript.jsonl` 并在截断时自动补全 `transcript_full.jsonl` 完整正文。
+- **一键「交接新窗」· 冷热智能分流**：
+  - 按当前窗口模型与停顿间隔智能推荐路线（Neon ≤ 20 分钟、Hydrogen ≤ 5 分钟、Carbon/Claude ≤ 3 分钟走本窗趁热写；超时自动建议外挂 API 现烤，避开重读主窗额度）；
+  - 外挂 API 现烤自动调用 **Gemini 4 Hydrogen（`MEDIUM` 中思考档）** 重新清洗完整日志并抽取文件路径与报错现场，末尾附原对话回查索引，生成后可编辑并自动带入同项目新空白窗输入框（同时写入剪贴板兜底）。
+- **缓存状态红绿圆点 · 零跳变原位锚点**：
+  - 收起为 `32px` 胶囊时，最左侧以低饱和小绿点（尚在缓存）/ 小红点（已过期）极简提醒，悬停显示模型与剩余安全区；展开为卡片时圆点稳稳锚定顶栏最左侧原位展开成 `● 尚在缓存 · X 分钟前`，本地每 10 秒实时更新。
 - **MorandiNotes 同款磨砂玻璃 · 6 款日夜双态色盘**：
   - 燕麦奶霜 `oatCream` · 雾霭灰蓝 `mistBlue` · 干枯玫瑰 `dustyRose` · 鼠尾草绿 `sageGreen` · 焦糖奶咖 `warmTaupe` · 烟雨暮紫 `mutedLavender`；
   - 实时检测窗口底色亮度，在浅色 / 深色主题下自动切换玻璃透光度与文字对比度；
   - 展开态清晰区分现状正文与 `• 下一步` 独立区块，支持一键复制或收起为 `32px` 极简一句话胶囊，并在打开右侧辅助面板时自动左移避让。
-- **代理环境开箱即用**：自动识别 macOS 系统代理（`scutil --proxy`）与环境变量代理（`HTTPS_PROXY` / `HTTP_PROXY`），通过原生 `HTTP CONNECT` + `tls.connect` 隧道直连 Gemini API。
+- **稳健网络与单实例自愈**：自动识别 macOS 系统代理（`scutil --proxy`）与环境变量代理（`HTTPS_PROXY` / `HTTP_PROXY`），通过原生 `HTTP CONNECT` + `tls.connect` 隧道直连 Gemini API；请求结束立即释放隧道连接防泄露、遇 TLS 握手闪断自动重试 1 次、连通测试走轻量模型元数据接口，并内置 Unix Socket 易主自检防止多进程抢占窗口。
 
 ## 目录结构
 

@@ -10,6 +10,7 @@ import {
   VALID_PALETTES,
   normalizePalette,
   postGeminiJson,
+  testGeminiConnection,
   supportsThinkingLevel
 } from "./summary-daemon.mjs";
 
@@ -309,22 +310,10 @@ async function testGeminiDirectly(model) {
   }
   const t0 = Date.now();
   try {
-    const generationConfig = {
-      temperature: 0,
-      maxOutputTokens: 32,
-      responseMimeType: "application/json"
-    };
-    if (supportsThinkingLevel(model)) {
-      generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
-    }
-    await postGeminiJson({
+    await testGeminiConnection({
       model,
       apiKey,
-      payload: {
-        contents: [{ role: "user", parts: [{ text: '请仅返回 {"ok":true}' }] }],
-        generationConfig
-      },
-      timeoutMs: 25000
+      timeoutMs: 15000
     });
     return {
       ok: true,
@@ -385,7 +374,7 @@ const TOOLS = [
         autoUpdate: { type: "boolean", description: "每轮结束有新进展时是否自动静默更新" },
         model: {
           type: "string",
-          enum: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+          enum: ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
           description: "摘要总结模型"
         },
         palette: {
@@ -555,7 +544,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "summary-card",
-            version: "1.0.0"
+            version: "1.1.0"
           }
         }
       });
