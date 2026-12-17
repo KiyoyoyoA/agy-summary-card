@@ -689,17 +689,37 @@ export const SUMMARY_CARD_CSS = `/* 右上角对话实时摘要浮卡（方案 B
 #agy-sc-anchor .agy-sc-gen-btn {
   align-self: flex-start;
   height: 30px;
-  padding: 0 12px;
+  padding: 0 10px 0 6px;
+  margin-left: -6px;
   border-radius: 8px;
-  background: var(--agy-sc-next-bg);
-  border: 1px solid var(--agy-sc-next-border);
+  background: transparent;
+  border: 1px solid transparent;
   color: var(--agy-sc-next-text);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  letter-spacing: 0.01em;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+#agy-sc-anchor .agy-sc-gen-btn .agy-sc-return-ic {
+  color: var(--agy-sc-accent);
+  opacity: 0.9;
+  flex-shrink: 0;
+  transition: transform 160ms var(--agy-sc-ease), opacity 140ms ease;
 }
 #agy-sc-anchor .agy-sc-gen-btn:hover {
-  border-color: var(--agy-sc-accent);
+  background: var(--agy-sc-next-bg);
+  border-color: var(--agy-sc-next-border);
+}
+#agy-sc-anchor .agy-sc-gen-btn:hover .agy-sc-return-ic {
+  opacity: 1;
+  transform: translateX(1.5px);
+}
+#agy-sc-anchor .agy-sc-gen-btn:active {
+  transform: scale(0.98);
 }
 
 #agy-sc-anchor .agy-sc-err {
@@ -860,8 +880,9 @@ export const SUMMARY_CARD_CSS = `/* 右上角对话实时摘要浮卡（方案 B
   height: 30px;
   padding: 0 13px;
   border-radius: 8px;
-  background: var(--agy-sc-accent);
-  color: var(--agy-sc-accent-fg);
+  background: var(--agy-sc-next-bg);
+  border: 1px solid var(--agy-sc-next-border);
+  color: var(--agy-sc-next-text);
   font-size: 12.5px;
   font-weight: 600;
   letter-spacing: 0.01em;
@@ -871,10 +892,11 @@ export const SUMMARY_CARD_CSS = `/* 右上角对话实时摘要浮卡（方案 B
   gap: 5px;
   white-space: nowrap;
   margin-left: auto;
-  transition: filter 140ms ease, transform 120ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
 }
 #agy-sc-anchor .agy-sc-primary-btn:hover {
-  filter: brightness(1.06);
+  background: color-mix(in srgb, var(--agy-sc-accent) 18%, transparent);
+  border-color: var(--agy-sc-accent);
 }
 #agy-sc-anchor .agy-sc-primary-btn:active {
   transform: scale(0.98);
@@ -1359,6 +1381,7 @@ export const SUMMARY_CARD_JS = `(function initAgySummaryFloatingCard() {
   const CHEV_SM_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
   const BACK_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>';
   const ARROW_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="13 6 19 12 13 18"/></svg>';
+  const RETURN_SVG = '<svg class="agy-sc-return-ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>';
 
   let disposed = false;
   let currentConvId = '';
@@ -2417,7 +2440,7 @@ export const SUMMARY_CARD_JS = `(function initAgySummaryFloatingCard() {
         errHtml +
         '<div class="agy-sc-empty">' +
         '  <span>聊出实质进展后自动生成，或点下方立刻整理</span>' +
-        '  <button type="button" class="agy-sc-btn-reset agy-sc-gen-btn" data-agy-sc-action="refresh">立刻生成本对话摘要</button>' +
+        '  <button type="button" class="agy-sc-btn-reset agy-sc-gen-btn" data-agy-sc-action="refresh">' + RETURN_SVG + '<span>立刻生成本对话摘要</span></button>' +
         '</div>';
       return;
     }
