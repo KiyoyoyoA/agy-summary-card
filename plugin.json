@@ -1,8 +1,8 @@
 {
   "name": "summary-card",
   "displayName": "对话摘要浮卡",
-  "version": "1.1.0",
-  "description": "在 Antigravity 聊天窗口右上角悬浮莫兰迪磨砂玻璃实时对话摘要卡片：每轮结束后台静默增量提炼「现状 + 下一步」，支持胶囊左侧红绿点实时缓存状态提醒、一键冷热分流交接新窗（Hydrogen 中思考现烤）、6 款日夜自动换肤莫兰迪色盘与零外部依赖独立运行。",
+  "version": "1.2.0",
+  "description": "在 Antigravity 聊天窗口右上角悬浮莫兰迪磨砂玻璃实时对话摘要卡片：支持 OpenRouter、Gemini 与任意自定义 OpenAI 兼容 Base URL/模型，顶栏紧凑收纳自动开关与复制图标，支持挑几轮交接单、底栏原位下拉持久化交接清单、6 款日夜自动换肤莫兰迪色盘与零外部依赖独立运行。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开对话摘要浮卡设置面板",

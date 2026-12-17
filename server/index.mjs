@@ -9,8 +9,16 @@ import { fileURLToPath } from "node:url";
 import {
   VALID_PALETTES,
   normalizePalette,
+  normalizeBaseUrl,
+  isValidBaseUrlInput,
+  hasCustomBaseUrl,
+  isLoopbackBaseUrl,
+  isOpenRouterConfig,
+  readOpenRouterApiKey,
   postGeminiJson,
   testGeminiConnection,
+  testOpenRouterConnection,
+  testOpenAICompatConnection,
   supportsThinkingLevel
 } from "./summary-daemon.mjs";
 
@@ -56,7 +64,8 @@ const LAUNCH_PLIST_PATH = path.join(
 const DEFAULT_CONFIG = {
   enabled: true,
   autoUpdate: true,
-  model: "gemini-3.8-flash",
+  model: "deepseek/deepseek-v4.1-flash-1214",
+  baseUrl: "",
   palette: "oatCream",
   collapsed: false
 };
@@ -93,6 +102,7 @@ function loadConfig() {
     enabled: cfg.enabled !== false,
     autoUpdate: cfg.autoUpdate !== false,
     model: typeof cfg.model === "string" && cfg.model.trim() ? cfg.model.trim() : DEFAULT_CONFIG.model,
+    baseUrl: normalizeBaseUrl(cfg.baseUrl),
     palette: normalizePalette(cfg.palette),
     collapsed: cfg.collapsed === true
   };
@@ -103,6 +113,7 @@ function saveConfig(nextCfg) {
     enabled: nextCfg.enabled !== false,
     autoUpdate: nextCfg.autoUpdate !== false,
     model: typeof nextCfg.model === "string" && nextCfg.model.trim() ? nextCfg.model.trim() : DEFAULT_CONFIG.model,
+    baseUrl: normalizeBaseUrl(nextCfg.baseUrl),
     palette: normalizePalette(nextCfg.palette),
     collapsed: nextCfg.collapsed === true
   };
@@ -114,7 +125,7 @@ function readKeyRaw() {
   try {
     if (!fs.existsSync(KEY_PATH)) return "";
     const raw = fs.readFileSync(KEY_PATH, "utf8").trim();
-    return raw.length >= 20 ? raw : "";
+    return raw.length >= 8 ? raw : "";
   } catch {
     return "";
   }
@@ -303,18 +314,47 @@ async function ensureDaemon(enabled) {
   return false;
 }
 
-async function testGeminiDirectly(model) {
-  const apiKey = readKeyRaw();
-  if (!apiKey) {
-    return { ok: false, message: "尚未保存 Gemini API Key", model };
+async function testGeminiDirectly(model, rawBaseUrl = "") {
+  if (typeof rawBaseUrl === "string" && rawBaseUrl.trim() && !isValidBaseUrlInput(rawBaseUrl)) {
+    return { ok: false, message: "Base URL 需以 http:// 或 https:// 开头", model };
+  }
+  const baseUrl = normalizeBaseUrl(rawBaseUrl);
+  const useCustom = hasCustomBaseUrl(baseUrl);
+  const useOpenRouter = isOpenRouterConfig(model, baseUrl);
+  const apiKey = useOpenRouter ? readOpenRouterApiKey() : readKeyRaw();
+  const isLocal = useCustom && isLoopbackBaseUrl(baseUrl);
+  if (!apiKey && !isLocal) {
+    return { ok: false, message: "尚未保存 API Key", model };
   }
   const t0 = Date.now();
   try {
-    await testGeminiConnection({
-      model,
-      apiKey,
-      timeoutMs: 15000
-    });
+    if (useCustom) {
+      const r = await testOpenAICompatConnection({
+        baseUrl,
+        model,
+        apiKey,
+        timeoutMs: 18000
+      });
+      return {
+        ok: true,
+        message: "连通成功",
+        model: r?.model || model,
+        latencyMs: Date.now() - t0
+      };
+    }
+    if (useOpenRouter) {
+      await testOpenRouterConnection({
+        model,
+        apiKey,
+        timeoutMs: 15000
+      });
+    } else {
+      await testGeminiConnection({
+        model,
+        apiKey,
+        timeoutMs: 15000
+      });
+    }
     return {
       ok: true,
       message: "连通成功",
@@ -324,7 +364,7 @@ async function testGeminiDirectly(model) {
   } catch (err) {
     return {
       ok: false,
-      message: err?.message || "连接 Gemini 失败",
+      message: err?.message || (useOpenRouter ? "连接 OpenRouter 失败" : "连接模型接口失败"),
       model,
       latencyMs: Date.now() - t0
     };
@@ -348,7 +388,7 @@ const TOOLS = [
   {
     name: "open_summary_card",
     title: "对话摘要浮卡",
-    description: "打开「对话摘要浮卡」设置面板，配置 Gemini API Key、开关浮卡、切换 6 套莫兰迪色系、调整总结模型与更新节奏。",
+    description: "打开「对话摘要浮卡」设置面板，配置 API Key、自定义 Base URL 与模型、开关浮卡、切换 6 套莫兰迪色系与更新节奏。",
     inputSchema: {
       type: "object",
       properties: {}
@@ -374,8 +414,11 @@ const TOOLS = [
         autoUpdate: { type: "boolean", description: "每轮结束有新进展时是否自动静默更新" },
         model: {
           type: "string",
-          enum: ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
-          description: "摘要总结模型"
+          description: "摘要总结模型 ID（如 deepseek/deepseek-v4.1-flash-1214、gemini-3.8-flash 或任意自定义模型）"
+        },
+        baseUrl: {
+          type: "string",
+          description: "可选 OpenAI 兼容接口 Base URL（留空走内置 OpenRouter / Gemini 通道）"
         },
         palette: {
           type: "string",
@@ -398,17 +441,20 @@ const TOOLS = [
   {
     name: "app_save_config",
     title: "保存对话摘要浮卡配置",
-    description: "仅供设置面板调用：隔离保存或清除 Gemini API Key（0600 权限）、切换开关/色系/模型/节奏并可选测试连通性",
+    description: "仅供设置面板调用：隔离保存或清除 API Key（0600 权限）、切换开关/色系/模型/Base URL/节奏并可选测试连通性",
     inputSchema: {
       type: "object",
       properties: {
         enabled: { type: "boolean" },
         autoUpdate: { type: "boolean" },
         model: { type: "string" },
+        baseUrl: { type: "string" },
         palette: { type: "string" },
         apiKey: { type: "string" },
         clearApiKey: { type: "boolean" },
-        testConnection: { type: "boolean" }
+        testConnection: { type: "boolean" },
+        testModel: { type: "string" },
+        testBaseUrl: { type: "string" }
       }
     },
     _meta: { ui: { visibility: ["app"] } }
@@ -422,19 +468,27 @@ async function applySettingsPatch(args = {}) {
     } catch {}
   } else if (typeof args.apiKey === "string" && args.apiKey.trim()) {
     const trimmed = args.apiKey.trim();
-    if (trimmed.length < 20) {
+    if (trimmed.length < 8) {
       return {
-        error: "API Key 长度不足（至少 20 个字符），请检查是否粘贴完整"
+        error: "API Key 长度不足（至少 8 个字符），请检查是否粘贴完整"
       };
     }
     writeApiKeyAtomic(trimmed);
   }
 
+  if (typeof args.baseUrl === "string" && args.baseUrl.trim() && !isValidBaseUrlInput(args.baseUrl)) {
+    return {
+      error: "Base URL 格式无效，需以 http:// 或 https:// 开头"
+    };
+  }
+
   const cur = loadConfig();
+  const nextBaseUrl = typeof args.baseUrl === "string" ? normalizeBaseUrl(args.baseUrl) : cur.baseUrl;
   const nextCfg = saveConfig({
     enabled: typeof args.enabled === "boolean" ? args.enabled : cur.enabled,
     autoUpdate: typeof args.autoUpdate === "boolean" ? args.autoUpdate : cur.autoUpdate,
     model: typeof args.model === "string" && args.model.trim() ? args.model.trim() : cur.model,
+    baseUrl: nextBaseUrl,
     palette:
       typeof args.palette === "string" && VALID_PALETTES.has(args.palette.trim())
         ? args.palette.trim()
@@ -451,12 +505,20 @@ async function applySettingsPatch(args = {}) {
 
   let testResult = null;
   if (args.testConnection === true) {
+    const testModel =
+      typeof args.testModel === "string" && args.testModel.trim()
+        ? args.testModel.trim()
+        : nextCfg.model;
+    const testBaseUrl =
+      typeof args.testBaseUrl === "string"
+        ? args.testBaseUrl.trim()
+        : nextCfg.baseUrl;
     if (nextCfg.enabled) {
       testResult =
-        (await sendSocketCmd({ cmd: "test_key", model: nextCfg.model }, 27000)) ||
-        (await testGeminiDirectly(nextCfg.model));
+        (await sendSocketCmd({ cmd: "test_key", model: testModel, baseUrl: testBaseUrl }, 27000)) ||
+        (await testGeminiDirectly(testModel, testBaseUrl));
     } else {
-      testResult = await testGeminiDirectly(nextCfg.model);
+      testResult = await testGeminiDirectly(testModel, testBaseUrl);
     }
   }
 
@@ -497,7 +559,7 @@ async function handleToolCall(name, args = {}) {
         ? `连通成功（${testResult.model} · ${testResult.latencyMs}ms）`
         : `连通失败：${testResult.message}`
       : args.clearApiKey === true
-        ? "已清除本地保存的 Gemini API Key"
+        ? "已清除本地保存的 API Key"
         : typeof args.apiKey === "string" && args.apiKey.trim()
           ? `API Key 已安全隔离保存（${uiConfig.keyMasked}）`
           : typeof args.enabled === "boolean"
@@ -544,7 +606,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "summary-card",
-            version: "1.1.0"
+            version: "1.2.0"
           }
         }
       });

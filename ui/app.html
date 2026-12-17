@@ -357,6 +357,63 @@
     .key-input:focus {
       border-color: var(--accent);
     }
+    .row.stack {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+    .row-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    @media (max-width: 520px) {
+      .field-grid { grid-template-columns: 1fr; }
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .field label {
+      font-size: 11.2px;
+      color: var(--fg-2);
+      font-weight: 500;
+    }
+    .custom-collapse {
+      display: grid;
+      grid-template-rows: 0fr;
+      transition: grid-template-rows 0.24s var(--ease);
+    }
+    .custom-collapse.open {
+      grid-template-rows: 1fr;
+    }
+    .custom-collapse > div {
+      overflow: hidden;
+      min-height: 0;
+    }
+    .custom-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 2px;
+    }
+    .custom-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 7px;
+    }
+    .btn.sm {
+      padding: 4px 10px;
+      font-size: 11.5px;
+    }
 
     .btn {
       appearance: none;
@@ -462,11 +519,12 @@
       ];
 
       const MODELS = [
+        { value: "deepseek/deepseek-v4.1-flash-1214", label: "DeepSeek V4.1 Flash" },
+        { value: "z-ai/glm-5.3-flash", label: "GLM 5.3 Flash" },
         { value: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
-        { value: "gemini-3.8-flash", label: "Gemini 3.8 Flash" },
-        { value: "gemini-3.6-flash", label: "Gemini 3.6 Flash" },
-        { value: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite" }
+        { value: "gemini-3.8-flash", label: "Gemini 3.8 Flash" }
       ];
+      const PRESET_SET = new Set(MODELS.map((m) => m.value));
 
       const PACES = [
         { value: "auto", label: "有进展时自动静默更新" },
@@ -477,8 +535,21 @@
         config: null,
         busy: false,
         testing: false,
-        testNote: null
+        testNote: null,
+        customOpen: false,
+        customToggled: false
       };
+
+      function isLoopbackUrl(raw) {
+        const s = String(raw || "").trim();
+        if (!s) return false;
+        try {
+          const h = new URL(s).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+          return h === "localhost" || h === "127.0.0.1" || h === "::1" || h.endsWith(".localhost");
+        } catch {
+          return false;
+        }
+      }
 
       let rpcId = 1;
       let initialized = false;
@@ -639,7 +710,7 @@
           return "当前 API Key 配额已达上限或触发限流，请稍后再试。";
         }
         if (/timeout|超时|ECONNREFUSED|ENOTFOUND|代理/i.test(s)) {
-          return "无法连接 Google Gemini 接口：" + s + "（请确认本机代理或网络畅通）。";
+          return "无法连接模型接口：" + s + "（请确认 Base URL、本机代理或网络畅通）。";
         }
         return s || "连通测试失败，请稍后重试。";
       }
@@ -656,7 +727,10 @@
         const enabled = cfg.enabled !== false;
         const daemonOnline = Boolean(cfg.daemonRunning);
         const curPalette = cfg.palette || "oatCream";
-        const curModel = cfg.model || "gemini-3.8-flash";
+        const curModel = cfg.model || "deepseek/deepseek-v4.1-flash-1214";
+        const curBaseUrl = String(cfg.baseUrl || "").trim();
+        const isCustomActive = Boolean(curBaseUrl) || !PRESET_SET.has(curModel);
+        if (!state.customToggled) state.customOpen = isCustomActive;
         const curPace = cfg.autoUpdate !== false ? "auto" : "manual";
         const summaryCount = Number(cfg.summaryCount || 0);
 
@@ -678,7 +752,7 @@
           (m) => `
             <button
               type="button"
-              class="seg-opt ${curModel === m.value ? "active" : ""}"
+              class="seg-opt ${!curBaseUrl && curModel === m.value ? "active" : ""}"
               data-model="${escapeHtml(m.value)}"
             >${escapeHtml(m.label)}</button>
           `
@@ -696,7 +770,9 @@
 
         const keyBadge = cfg.keyConfigured
           ? `<span class="badge ok">已保存 ${escapeHtml(cfg.keyMasked || "••••")}</span>`
-          : `<span class="badge">未配置</span>`;
+          : isLoopbackUrl(curBaseUrl)
+            ? `<span class="badge">本地免填</span>`
+            : `<span class="badge">未配置</span>`;
 
         const testNoteHtml = state.testNote
           ? `<div class="test-note ${state.testNote.ok ? "ok" : "err"}">${escapeHtml(state.testNote.text)}</div>`
@@ -746,17 +822,46 @@
                 <span class="card-title">总结引擎与更新节奏</span>
                 <span class="card-hint">自动过滤短寒暄与子代理会话</span>
               </div>
-              <div class="row">
+              <div class="row stack">
                 <div class="row-info">
                   <span class="row-name">摘要模型</span>
-                  <span class="row-desc">日常摘要走所选模型（低思考）；外挂 API 现烤交接单自动用 Hydrogen 中思考</span>
+                  <span class="row-desc">模型名含 / 时默认走 OpenRouter，否则走 Gemini；也可在下方指定任意 OpenAI 兼容接口</span>
                 </div>
                 <div class="seg-bar">${modelHtml}</div>
+              </div>
+              <div class="row stack">
+                <div class="row-head">
+                  <div class="title-row">
+                    <span class="row-name">自定义接口与模型</span>
+                    ${isCustomActive ? `<span class="badge ok">已启用</span>` : ""}
+                  </div>
+                  <button type="button" class="btn sm" id="btn-toggle-custom">${state.customOpen ? "收起" : "展开"}</button>
+                </div>
+                <div class="custom-collapse ${state.customOpen ? "open" : ""}">
+                  <div>
+                    <div class="custom-body">
+                      <div class="field-grid">
+                        <div class="field">
+                          <label for="base-url-input">Base URL（留空走内置通道）</label>
+                          <input type="url" class="key-input" id="base-url-input" autocomplete="off" spellcheck="false" value="${escapeHtml(curBaseUrl)}" placeholder="https://api.deepseek.com/v1" />
+                        </div>
+                        <div class="field">
+                          <label for="model-id-input">模型 ID</label>
+                          <input type="text" class="key-input" id="model-id-input" autocomplete="off" spellcheck="false" value="${escapeHtml(curModel)}" placeholder="deepseek-chat / gpt-4o-mini" />
+                        </div>
+                      </div>
+                      <div class="custom-actions">
+                        ${isCustomActive ? `<button type="button" class="btn sm" id="btn-reset-custom">恢复默认</button>` : ""}
+                        <button type="button" class="btn primary sm" id="btn-save-custom">保存接口与模型</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
               <div class="row">
                 <div class="row-info">
                   <span class="row-name">更新触发方式</span>
-                  <span class="row-desc">可随时在浮卡左下角一键切换自动或手动刷新</span>
+                  <span class="row-desc">可随时在浮卡顶栏一键切换自动或手动刷新</span>
                 </div>
                 <div class="seg-bar">${paceHtml}</div>
               </div>
@@ -764,11 +869,11 @@
 
             <section class="card">
               <div class="card-head">
-                <span class="card-title">Gemini API Key（本地隔离）</span>
+                <span class="card-title">API Key（本地隔离）</span>
                 ${keyBadge}
               </div>
               <div class="row-desc">
-                仅以 0600 权限隔离保存至 ~/.config/agy-summary-card/gemini_api_key，绝不写入插件目录或回传对话。
+                仅以 0600 权限隔离保存至 ~/.config/agy-summary-card/gemini_api_key，绝不写入插件目录或回传对话（OpenRouter 亦支持 OPENROUTER_API_KEY 环境变量）。
               </div>
               <div class="key-row">
                 <input
@@ -776,7 +881,7 @@
                   class="key-input"
                   id="api-key-input"
                   autocomplete="off"
-                  placeholder="粘贴 Gemini API Key（保存后立即清空输入框）"
+                  placeholder="粘贴 API Key（保存后立即清空输入框）"
                 />
                 <button type="button" class="btn primary" id="btn-save-key">保存</button>
                 <button type="button" class="btn" id="btn-test-key" ${state.testing ? "disabled" : ""}>
@@ -816,10 +921,41 @@
           btn.addEventListener("click", async () => {
             const model = btn.getAttribute("data-model");
             if (!model) return;
-            if (state.config) state.config.model = model;
+            state.testNote = null;
+            if (state.config) {
+              state.config.model = model;
+              state.config.baseUrl = "";
+            }
             render();
-            await callTool("app_save_config", { model });
+            await callTool("app_save_config", { model, baseUrl: "" });
           });
+        });
+
+        document.getElementById("btn-toggle-custom")?.addEventListener("click", () => {
+          state.customToggled = true;
+          state.customOpen = !state.customOpen;
+          render();
+        });
+
+        document.getElementById("btn-save-custom")?.addEventListener("click", async () => {
+          const baseUrl = String(document.getElementById("base-url-input")?.value || "").trim();
+          const model = String(document.getElementById("model-id-input")?.value || "").trim();
+          if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+            showToast("Base URL 需以 http:// 或 https:// 开头");
+            return;
+          }
+          if (!model) {
+            showToast("请先填写模型 ID");
+            return;
+          }
+          state.testNote = null;
+          await callTool("app_save_config", { baseUrl, model });
+        });
+
+        document.getElementById("btn-reset-custom")?.addEventListener("click", async () => {
+          state.testNote = null;
+          state.customToggled = false;
+          await callTool("app_save_config", { baseUrl: "", model: "deepseek/deepseek-v4.1-flash-1214" });
         });
 
         document.querySelectorAll("[data-pace]").forEach((btn) => {
@@ -837,7 +973,7 @@
           const input = document.getElementById("api-key-input");
           const rawKey = String(input?.value || "").trim();
           if (!rawKey) {
-            showToast("请先粘贴 Gemini API Key");
+            showToast("请先粘贴 API Key");
             return;
           }
           state.testNote = null;
@@ -848,11 +984,22 @@
         document.getElementById("btn-test-key")?.addEventListener("click", async () => {
           const input = document.getElementById("api-key-input");
           const rawKey = String(input?.value || "").trim();
+          const baseInput = document.getElementById("base-url-input");
+          const modelInput = document.getElementById("model-id-input");
+          const testBaseUrl = String(baseInput ? baseInput.value : state.config?.baseUrl || "").trim();
+          const testModel = String(modelInput ? modelInput.value : state.config?.model || "").trim();
           state.testing = true;
           state.testNote = null;
           render();
+          const restoreDraftInputs = () => {
+            const b = document.getElementById("base-url-input");
+            const m = document.getElementById("model-id-input");
+            if (b) b.value = testBaseUrl;
+            if (m) m.value = testModel;
+          };
+          restoreDraftInputs();
           try {
-            const args = { testConnection: true };
+            const args = { testConnection: true, testBaseUrl, testModel };
             if (rawKey) args.apiKey = rawKey;
             if (input) input.value = "";
             const res = await callTool("app_save_config", args);
@@ -868,6 +1015,7 @@
           } finally {
             state.testing = false;
             render();
+            restoreDraftInputs();
           }
         });
 
@@ -885,7 +1033,7 @@
             "ui/initialize",
             {
               appCapabilities: {},
-              appInfo: { name: "对话摘要浮卡", version: "1.0.0" },
+              appInfo: { name: "对话摘要浮卡", version: "1.2.0" },
               protocolVersion: "2026-01-26"
             },
             4000

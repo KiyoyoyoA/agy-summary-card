@@ -27,12 +27,18 @@ export const DATA_DIR = parseDataDirArg(process.argv);
 export const PID_PATH = path.join(DATA_DIR, "summary-daemon.pid");
 export const SOCK_PATH = path.join(DATA_DIR, "summary.sock");
 export const SUMMARIES_DIR = path.join(DATA_DIR, "summaries");
+export const HANDOFFS_DIR = path.join(DATA_DIR, "handoffs");
 export const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 export const LOG_PATH = path.join(DATA_DIR, "summary-daemon.log");
 
 export const KEY_DIR = path.join(os.homedir(), ".config", "agy-summary-card");
 export const KEY_PATH = path.join(KEY_DIR, "gemini_api_key");
 const BRAIN_DIR = path.join(os.homedir(), ".gemini", "antigravity", "brain");
+
+function isDaemonNeeded() {
+  const cfg = loadConfig();
+  return cfg.enabled !== false;
+}
 
 export function getDevToolsPortPath() {
   if (process.platform === "darwin") {
@@ -59,10 +65,59 @@ export function normalizePalette(val) {
   return VALID_PALETTES.has(s) ? s : "oatCream";
 }
 
+export function normalizeBaseUrl(val) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    return s.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+export function isValidBaseUrlInput(val) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) return true;
+  return Boolean(normalizeBaseUrl(s));
+}
+
+export function isLoopbackHost(hostname) {
+  const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h.endsWith(".localhost");
+}
+
+export function isLoopbackBaseUrl(baseUrl) {
+  const norm = normalizeBaseUrl(baseUrl);
+  if (!norm) return false;
+  try {
+    return isLoopbackHost(new URL(norm).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveChatCompletionsUrl(baseUrl) {
+  const norm = normalizeBaseUrl(baseUrl);
+  if (!norm) throw new Error("Base URL 无效，需以 http:// 或 https:// 开头");
+  const u = new URL(norm);
+  const cleanPath = u.pathname.replace(/\/+$/, "");
+  if (cleanPath.endsWith("/chat/completions")) {
+    u.pathname = cleanPath;
+  } else if (cleanPath && cleanPath !== "/") {
+    u.pathname = `${cleanPath}/chat/completions`;
+  } else {
+    u.pathname = "/v1/chat/completions";
+  }
+  return u;
+}
+
 export const DEFAULT_CONFIG = {
   enabled: true,
   autoUpdate: true,
-  model: "gemini-3.8-flash",
+  model: "deepseek/deepseek-v4.1-flash-1214",
+  baseUrl: "",
   palette: "oatCream",
   collapsed: false
 };
@@ -79,6 +134,8 @@ let shuttingDown = false;
 let ownSocketIno = 0;
 
 const HANDOFF_API_MODEL = "gemini-4-hydrogen";
+const HANDOFF_OPENROUTER_MODEL = "z-ai/glm-5.3";
+const OPENROUTER_KEY_FILE = path.join(KEY_DIR, "openrouter_api_key");
 
 function ensureDir(dir, mode = 0o755) {
   fs.mkdirSync(dir, { recursive: true, mode });
@@ -115,6 +172,7 @@ function loadConfig() {
     enabled: cfg.enabled !== false,
     autoUpdate: cfg.autoUpdate !== false,
     model: typeof cfg.model === "string" && cfg.model.trim() ? cfg.model.trim() : DEFAULT_CONFIG.model,
+    baseUrl: normalizeBaseUrl(cfg.baseUrl),
     palette: normalizePalette(cfg.palette),
     collapsed: cfg.collapsed === true
   };
@@ -125,6 +183,7 @@ function saveConfig(nextCfg) {
     enabled: nextCfg.enabled !== false,
     autoUpdate: nextCfg.autoUpdate !== false,
     model: typeof nextCfg.model === "string" && nextCfg.model.trim() ? nextCfg.model.trim() : DEFAULT_CONFIG.model,
+    baseUrl: normalizeBaseUrl(nextCfg.baseUrl),
     palette: normalizePalette(nextCfg.palette),
     collapsed: nextCfg.collapsed === true
   };
@@ -132,14 +191,50 @@ function saveConfig(nextCfg) {
   return normalized;
 }
 
+export function isOpenRouterModel(model) {
+  return String(model || "").trim().includes("/");
+}
+
+export function hasCustomBaseUrl(baseUrl) {
+  return Boolean(normalizeBaseUrl(baseUrl));
+}
+
+export function isOpenRouterConfig(model, baseUrl = "") {
+  return !hasCustomBaseUrl(baseUrl) && isOpenRouterModel(model);
+}
+
 function readApiKey() {
   try {
     if (!fs.existsSync(KEY_PATH)) return "";
     const key = fs.readFileSync(KEY_PATH, "utf8").trim();
-    return key.length >= 20 ? key : "";
+    return key.length >= 8 ? key : "";
   } catch {
     return "";
   }
+}
+
+export function readOpenRouterApiKey() {
+  const envKey = String(process.env.OPENROUTER_API_KEY || "").trim();
+  if (envKey.length >= 8) return envKey;
+  try {
+    if (fs.existsSync(OPENROUTER_KEY_FILE)) {
+      const fKey = fs.readFileSync(OPENROUTER_KEY_FILE, "utf8").trim();
+      if (fKey.length >= 8) return fKey;
+    }
+  } catch {}
+  return readApiKey();
+}
+
+function readApiKeyForModel(model, baseUrl = "") {
+  if (hasCustomBaseUrl(baseUrl)) {
+    return readApiKey();
+  }
+  return isOpenRouterModel(model) ? readOpenRouterApiKey() : readApiKey();
+}
+
+function isKeyReadyForConfig(model, baseUrl = "") {
+  if (hasCustomBaseUrl(baseUrl) && isLoopbackBaseUrl(baseUrl)) return true;
+  return Boolean(readApiKeyForModel(model, baseUrl));
 }
 
 function sanitizeConvId(convId) {
@@ -163,6 +258,89 @@ function saveSummary(convId, summaryObj) {
   const p = summaryPathFor(convId);
   if (!p) return;
   writeJsonAtomic(p, summaryObj);
+}
+
+function handoffsPathFor(convId) {
+  const cid = sanitizeConvId(convId);
+  if (!cid) return "";
+  return path.join(HANDOFFS_DIR, `${cid}.json`);
+}
+
+function extractHandoffPreview(text) {
+  const lines = String(text || "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    if (/^#+\s*/.test(line)) continue;
+    if (/^[-=*_]{3,}$/.test(line)) continue;
+    if (line.startsWith("【原对话回查索引】")) continue;
+    const cleaned = line.replace(/^[-*•]\s*/, "").replace(/\*\*/g, "").trim();
+    if (cleaned) return truncateText(cleaned, 42);
+  }
+  return "交接单草稿";
+}
+
+function loadHandoffHistory(convId) {
+  const p = handoffsPathFor(convId);
+  if (!p) return [];
+  const raw = readJsonSafe(p, []);
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item) => item && typeof item.id === "string" && typeof item.text === "string" && item.text.trim())
+    .slice(0, 20);
+}
+
+function saveHandoffHistory(convId, list) {
+  const p = handoffsPathFor(convId);
+  if (!p) return [];
+  const clean = Array.isArray(list) ? list.slice(0, 20) : [];
+  writeJsonAtomic(p, clean);
+  return clean;
+}
+
+function appendHandoffHistory(convId, { route, scopeLabel, selectedCount, text }) {
+  const list = loadHandoffHistory(convId);
+  const item = {
+    id: `hf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    createdAt: Date.now(),
+    route: route === "inchat" ? "inchat" : "api",
+    scopeLabel: String(scopeLabel || (selectedCount > 0 ? `精选 ${selectedCount} 轮` : "全窗口对话")),
+    selectedCount: Number(selectedCount) || 0,
+    preview: extractHandoffPreview(text),
+    text: String(text || "").trim()
+  };
+  const next = saveHandoffHistory(convId, [item, ...list]);
+  return { item, history: next };
+}
+
+function updateHandoffHistoryItem(convId, id, text) {
+  const targetId = String(id || "").trim();
+  const cleanText = String(text || "").trim();
+  if (!targetId || !cleanText) return loadHandoffHistory(convId);
+  const list = loadHandoffHistory(convId);
+  let changed = false;
+  const next = list.map((item) => {
+    if (item.id === targetId) {
+      changed = true;
+      return {
+        ...item,
+        text: cleanText,
+        preview: extractHandoffPreview(cleanText)
+      };
+    }
+    return item;
+  });
+  return changed ? saveHandoffHistory(convId, next) : list;
+}
+
+function deleteHandoffHistoryItem(convId, id) {
+  const targetId = String(id || "").trim();
+  if (!targetId) return loadHandoffHistory(convId);
+  const list = loadHandoffHistory(convId);
+  const next = list.filter((item) => item.id !== targetId);
+  return saveHandoffHistory(convId, next);
 }
 
 function pingExistingSocket() {
@@ -308,14 +486,26 @@ function isRetryableNetworkError(err) {
   );
 }
 
-async function requestGeminiJsonOnce({ method = "POST", reqPath, apiKey, payload = null, timeoutMs = 25000 }) {
-  const targetHost = "generativelanguage.googleapis.com";
+async function requestHttpsJsonOnce({
+  protocol = "https:",
+  targetHost,
+  targetPort = 0,
+  method = "POST",
+  reqPath,
+  extraHeaders = {},
+  payload = null,
+  timeoutMs = 25000,
+  apiLabel = "API",
+  bypassProxy = false
+}) {
+  const isHttp = protocol === "http:";
+  const port = Number(targetPort) > 0 ? Number(targetPort) : (isHttp ? 80 : 443);
   const bodyStr = payload !== null && payload !== undefined ? JSON.stringify(payload) : "";
-  const proxy = detectProxyConfig();
+  const proxy = bypassProxy || isLoopbackHost(targetHost) ? null : detectProxyConfig();
 
   let tlsSocket = null;
-  if (proxy) {
-    tlsSocket = await connectTlsThroughHttpProxy(proxy, targetHost, 443, Math.min(timeoutMs, 12000));
+  if (proxy && !isHttp) {
+    tlsSocket = await connectTlsThroughHttpProxy(proxy, targetHost, port, Math.min(timeoutMs, 12000));
   }
 
   return new Promise((resolve, reject) => {
@@ -336,26 +526,36 @@ async function requestGeminiJsonOnce({ method = "POST", reqPath, apiKey, payload
     const headers = {
       "Accept-Encoding": "identity",
       Connection: "close",
-      "x-goog-api-key": apiKey
+      ...extraHeaders
     };
     if (bodyStr) {
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = Buffer.byteLength(bodyStr, "utf8");
     }
 
-    const options = {
-      hostname: targetHost,
-      port: 443,
-      path: reqPath,
-      method,
-      headers
-    };
+    const useHttpProxy = Boolean(proxy && isHttp);
+    const options = useHttpProxy
+      ? {
+          hostname: proxy.host,
+          port: proxy.port,
+          path: `http://${targetHost}${port === 80 ? "" : `:${port}`}${reqPath}`,
+          method,
+          headers: { Host: port === 80 ? targetHost : `${targetHost}:${port}`, ...headers }
+        }
+      : {
+          hostname: targetHost,
+          port,
+          path: reqPath,
+          method,
+          headers
+        };
     if (tlsSocket) {
       options.agent = false;
       options.createConnection = () => tlsSocket;
     }
 
-    const req = https.request(options, (res) => {
+    const transport = isHttp ? http : https;
+    const req = transport.request(options, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => {
@@ -363,12 +563,12 @@ async function requestGeminiJsonOnce({ method = "POST", reqPath, apiKey, payload
         let json = null;
         try { json = JSON.parse(text); } catch {}
         if (res.statusCode < 200 || res.statusCode >= 300) {
-          const msg = json?.error?.message || `HTTP ${res.statusCode}`;
+          const msg = json?.error?.message || json?.message || `HTTP ${res.statusCode}`;
           done(reject, new Error(msg));
           return;
         }
         if (!json) {
-          done(reject, new Error("Gemini 返回内容非合法 JSON"));
+          done(reject, new Error(`${apiLabel} 返回内容非合法 JSON`));
           return;
         }
         done(resolve, json);
@@ -378,7 +578,7 @@ async function requestGeminiJsonOnce({ method = "POST", reqPath, apiKey, payload
 
     const timer = setTimeout(() => {
       try { req.destroy(); } catch {}
-      done(reject, new Error(`请求 Gemini API 超时（${Math.round(timeoutMs / 1000)} 秒）`));
+      done(reject, new Error(`请求 ${apiLabel} 超时（${Math.round(timeoutMs / 1000)} 秒）`));
     }, timeoutMs);
 
     req.on("error", (err) => {
@@ -392,16 +592,28 @@ async function requestGeminiJsonOnce({ method = "POST", reqPath, apiKey, payload
   });
 }
 
-async function requestGeminiJson({ method = "POST", reqPath, apiKey, payload = null, timeoutMs = 25000, retries = 1 }) {
+async function requestHttpsJson({
+  protocol = "https:",
+  targetHost,
+  targetPort = 0,
+  method = "POST",
+  reqPath,
+  extraHeaders = {},
+  payload = null,
+  timeoutMs = 25000,
+  retries = 1,
+  apiLabel = "API",
+  bypassProxy = false
+}) {
   let lastErr = null;
   const maxAttempts = Math.max(1, 1 + Number(retries || 0));
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await requestGeminiJsonOnce({ method, reqPath, apiKey, payload, timeoutMs });
+      return await requestHttpsJsonOnce({ protocol, targetHost, targetPort, method, reqPath, extraHeaders, payload, timeoutMs, apiLabel, bypassProxy });
     } catch (err) {
       lastErr = err;
       if (attempt < maxAttempts && isRetryableNetworkError(err)) {
-        logLine(`gemini network retry (${attempt}/${maxAttempts - 1}): ${err?.message || err}`);
+        logLine(`${apiLabel.toLowerCase()} network retry (${attempt}/${maxAttempts - 1}): ${err?.message || err}`);
         await new Promise((r) => setTimeout(r, 350));
         continue;
       }
@@ -413,12 +625,107 @@ async function requestGeminiJson({ method = "POST", reqPath, apiKey, payload = n
 
 export async function postGeminiJson({ model, apiKey, payload, timeoutMs = 25000, retries = 1 }) {
   const reqPath = `/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  return requestGeminiJson({ method: "POST", reqPath, apiKey, payload, timeoutMs, retries });
+  return requestHttpsJson({
+    targetHost: "generativelanguage.googleapis.com",
+    method: "POST",
+    reqPath,
+    extraHeaders: { "x-goog-api-key": apiKey },
+    payload,
+    timeoutMs,
+    retries,
+    apiLabel: "Gemini API"
+  });
 }
 
 export async function testGeminiConnection({ model, apiKey, timeoutMs = 15000 }) {
   const reqPath = `/v1beta/models/${encodeURIComponent(model)}`;
-  return requestGeminiJson({ method: "GET", reqPath, apiKey, payload: null, timeoutMs, retries: 1 });
+  return requestHttpsJson({
+    targetHost: "generativelanguage.googleapis.com",
+    method: "GET",
+    reqPath,
+    extraHeaders: { "x-goog-api-key": apiKey },
+    payload: null,
+    timeoutMs,
+    retries: 1,
+    apiLabel: "Gemini API"
+  });
+}
+
+export async function postOpenRouterJson({ apiKey, payload, timeoutMs = 35000, retries = 1 }) {
+  return requestHttpsJson({
+    targetHost: "openrouter.ai",
+    method: "POST",
+    reqPath: "/api/v1/chat/completions",
+    extraHeaders: {
+      Authorization: `Bearer ${apiKey}`,
+      "HTTP-Referer": "https://github.com/KiyoyoyoA/agy-summary-card",
+      "X-Title": "Antigravity Summary Card"
+    },
+    payload,
+    timeoutMs,
+    retries,
+    apiLabel: "OpenRouter API"
+  });
+}
+
+export async function testOpenRouterConnection({ model, apiKey, timeoutMs = 15000 }) {
+  const res = await requestHttpsJson({
+    targetHost: "openrouter.ai",
+    method: "GET",
+    reqPath: "/api/v1/key",
+    extraHeaders: {
+      Authorization: `Bearer ${apiKey}`,
+      "HTTP-Referer": "https://github.com/KiyoyoyoA/agy-summary-card",
+      "X-Title": "Antigravity Summary Card"
+    },
+    payload: null,
+    timeoutMs,
+    retries: 1,
+    apiLabel: "OpenRouter API"
+  });
+  return { ok: true, model, keyInfo: Boolean(res?.data) };
+}
+
+export async function postOpenAICompatJson({ baseUrl, apiKey, payload, timeoutMs = 35000, retries = 1 }) {
+  const url = resolveChatCompletionsUrl(baseUrl);
+  const extraHeaders = {};
+  const trimmedKey = String(apiKey || "").trim();
+  if (trimmedKey) {
+    extraHeaders.Authorization = `Bearer ${trimmedKey}`;
+  }
+  return requestHttpsJson({
+    protocol: url.protocol,
+    targetHost: url.hostname,
+    targetPort: Number(url.port) || 0,
+    method: "POST",
+    reqPath: `${url.pathname}${url.search}`,
+    extraHeaders,
+    payload,
+    timeoutMs,
+    retries,
+    apiLabel: "自定义接口",
+    bypassProxy: isLoopbackHost(url.hostname)
+  });
+}
+
+export async function testOpenAICompatConnection({ baseUrl, model, apiKey, timeoutMs = 18000 }) {
+  const targetModel = String(model || "").trim();
+  if (!targetModel) {
+    throw new Error("请先填写自定义模型 ID");
+  }
+  const res = await postOpenAICompatJson({
+    baseUrl,
+    apiKey,
+    payload: {
+      model: targetModel,
+      messages: [{ role: "user", content: "ok" }],
+      max_tokens: 8,
+      temperature: 0
+    },
+    timeoutMs,
+    retries: 0
+  });
+  return { ok: true, model: res?.model || targetModel };
 }
 
 export function supportsThinkingLevel(model) {
@@ -444,6 +751,19 @@ function extractCandidateText(respJson) {
   const nonThought = parts.filter((p) => p && typeof p.text === "string" && !p.thought).map((p) => p.text);
   if (nonThought.length) return nonThought.join("\n").trim();
   return parts.filter((p) => p && typeof p.text === "string").map((p) => p.text).join("\n").trim();
+}
+
+function extractOpenRouterText(respJson) {
+  const content = respJson?.choices?.[0]?.message?.content;
+  if (typeof content === "string") return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .filter((p) => p && typeof p.text === "string")
+      .map((p) => p.text)
+      .join("\n")
+      .trim();
+  }
+  return "";
 }
 
 function truncateText(str, maxLen) {
@@ -613,7 +933,7 @@ function totalTurnsChars(turns) {
   return turns.reduce((acc, t) => acc + (t.userText?.length || 0) + (t.aiText?.length || 0), 0);
 }
 
-async function runGeminiSummary({ model, apiKey, existingSummary, turns, incremental }) {
+async function runGeminiSummary({ model, baseUrl = "", apiKey, existingSummary, turns, incremental }) {
   const systemPrompt = [
     "你是桌面端侧边/角落悬浮「对话实时摘要浮卡」的后台提炼助手。",
     "请严格用简洁、自然、人话的中文输出一个 JSON 对象，包含三个字段：",
@@ -647,25 +967,79 @@ async function runGeminiSummary({ model, apiKey, existingSummary, turns, increme
     ].join("\n");
   }
 
-  const generationConfig = {
-    temperature: 0.2,
-    responseMimeType: "application/json"
-  };
-  if (supportsThinkingLevel(model)) {
-    generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
+  let rawText = "";
+  if (hasCustomBaseUrl(baseUrl)) {
+    const basePayload = {
+      model,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      temperature: 0.2,
+      max_tokens: 600
+    };
+    let respJson;
+    try {
+      respJson = await postOpenAICompatJson({
+        baseUrl,
+        apiKey,
+        payload: { ...basePayload, response_format: { type: "json_object" } },
+        timeoutMs: 30000,
+        retries: 1
+      });
+    } catch (err) {
+      if (/response_format|json_object|unsupported|invalid/i.test(String(err?.message || ""))) {
+        respJson = await postOpenAICompatJson({
+          baseUrl,
+          apiKey,
+          payload: basePayload,
+          timeoutMs: 30000,
+          retries: 0
+        });
+      } else {
+        throw err;
+      }
+    }
+    rawText = extractOpenRouterText(respJson);
+  } else if (isOpenRouterModel(model)) {
+    const respJson = await postOpenRouterJson({
+      apiKey,
+      payload: {
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt }
+        ],
+        temperature: 0.2,
+        max_tokens: 600,
+        response_format: { type: "json_object" },
+        reasoning: { effort: "none", exclude: true }
+      },
+      timeoutMs: 30000,
+      retries: 1
+    });
+    rawText = extractOpenRouterText(respJson);
+  } else {
+    const generationConfig = {
+      temperature: 0.2,
+      responseMimeType: "application/json"
+    };
+    if (supportsThinkingLevel(model)) {
+      generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
+    }
+
+    const respJson = await postGeminiJson({
+      model,
+      apiKey,
+      payload: {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+        generationConfig
+      }
+    });
+    rawText = extractCandidateText(respJson);
   }
 
-  const respJson = await postGeminiJson({
-    model,
-    apiKey,
-    payload: {
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-      generationConfig
-    }
-  });
-
-  const rawText = extractCandidateText(respJson);
   const parsed = parseJsonWithFallback(rawText);
   const pill = String(parsed?.pill || "").trim();
   const now = String(parsed?.now || "").trim();
@@ -795,7 +1169,9 @@ function resolveHotCacheLimitSec(modelName) {
   return 5 * 60;
 }
 
-function computeHandoffAdvice(meta, keyConfigured) {
+function computeHandoffAdvice(meta, keyConfigured, summaryModel = "", summaryBaseUrl = "") {
+  const useCustom = hasCustomBaseUrl(summaryBaseUrl);
+  const useOpenRouter = isOpenRouterConfig(summaryModel, summaryBaseUrl);
   const elapsedSec = Number(meta?.elapsedSec ?? -1);
   const elapsedZh = meta?.elapsedZh || "刚刚";
   const inputTokens = Number(meta?.inputTokens) || 0;
@@ -815,6 +1191,12 @@ function computeHandoffAdvice(meta, keyConfigured) {
   } else if (!meta?.hasTranscript) {
     recommended = "inchat";
     primaryReason = "未检测到本地记录，直接由本窗整理交接单。";
+  } else if (useCustom) {
+    recommended = "api";
+    primaryReason = "由自定义外挂接口现烤，不占主池额度、不污染原窗。";
+  } else if (useOpenRouter) {
+    recommended = "api";
+    primaryReason = "由外挂 API（GLM-5.3）现烤，不占主池额度、不污染原窗。";
   } else if (elapsedSec >= 0 && elapsedSec <= hotLimitSec) {
     recommended = "inchat";
     primaryReason = `${modelBadge} ${hotLimitMin} 分钟内缓存稳（当前隔 ${elapsedZh}），走本窗零现金，保留完整代码与报错现场。`;
@@ -840,8 +1222,12 @@ function computeHandoffAdvice(meta, keyConfigured) {
     recommended === "api"
       ? primaryReason
       : keyConfigured
-        ? "手动改走外挂 API：由 Hydrogen（MEDIUM 档）读取本地日志现烤交接单，不动主窗 5h 额度。"
-        : "尚未配置外挂 Gemini API Key，请先在「对话摘要浮卡」设置面板配置后再切换。";
+        ? useCustom
+          ? `手动改走外挂 API：由自定义接口（${summaryModel || "当前模型"}）读取本地日志现烤交接单，不动主窗 5h 额度。`
+          : useOpenRouter
+            ? "手动改走外挂 API：由 GLM 5.3（OpenRouter）读取本地日志现烤交接单，不动主窗 5h 额度。"
+            : "手动改走外挂 API：由 Hydrogen（MEDIUM 档）读取本地日志现烤交接单，不动主窗 5h 额度。"
+        : "尚未配置外挂 API Key，请先在设置面板配置后再切换。";
 
   const hasModelReply = Boolean(meta?.hasModelReply);
   const lastModelAt = Number(meta?.lastModelAt) || 0;
@@ -941,29 +1327,42 @@ function parseTranscriptForHandoff(transcriptPath) {
     if (e.source === "USER_EXPLICIT" && e.type === "USER_INPUT") {
       userIndices.push(i);
     }
-    if (Array.isArray(e.tool_calls)) {
-      extractFilePathsFromToolCalls(e.tool_calls, touchedFiles);
-    }
-    if (e.error && typeof e.error === "string" && e.error.trim()) {
-      errorSnippets.push(truncateText(e.error.trim(), 180));
-    }
   }
 
   const turns = [];
   for (let u = 0; u < userIndices.length; u++) {
     const startIdx = userIndices[u];
     const endIdx = u + 1 < userIndices.length ? userIndices[u + 1] : entries.length;
-    const userText = getContent(entries[startIdx]).trim();
+    const userEntry = entries[startIdx];
+    const userText = getContent(userEntry).trim();
+    const turnFiles = new Set();
+    const turnErrors = [];
     let aiText = "";
     for (let j = startIdx + 1; j < endIdx; j++) {
       const e = entries[j];
+      if (Array.isArray(e.tool_calls)) {
+        extractFilePathsFromToolCalls(e.tool_calls, turnFiles);
+        extractFilePathsFromToolCalls(e.tool_calls, touchedFiles);
+      }
+      if (e.error && typeof e.error === "string" && e.error.trim()) {
+        const snippet = truncateText(e.error.trim(), 180);
+        turnErrors.push(snippet);
+        errorSnippets.push(snippet);
+      }
       if (e.source === "MODEL") {
         const c = getContent(e).trim();
         if (c) aiText = c;
       }
     }
     if (userText || aiText) {
-      turns.push({ userText, aiText });
+      turns.push({
+        turnIndex: turns.length + 1,
+        stepIndex: Number(userEntry.step_index ?? 0),
+        userText,
+        aiText,
+        touchedFiles: Array.from(turnFiles),
+        errorSnippets: Array.from(new Set(turnErrors))
+      });
     }
   }
 
@@ -974,10 +1373,48 @@ function parseTranscriptForHandoff(transcriptPath) {
   };
 }
 
-function buildHandoffTurnsText(turns) {
+function cleanTurnPreview(userText) {
+  let s = String(userText || "").replace(/\r\n/g, "\n").trim();
+  if (!s) return "（无文本）";
+  const reqMatch = s.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  if (reqMatch && reqMatch[1]) {
+    s = reqMatch[1].trim();
+  } else {
+    s = s.replace(/<\/?USER_REQUEST>/gi, "").replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "").trim();
+  }
+  const footerIdx = s.indexOf("【原对话回查索引】");
+  if (footerIdx >= 0) {
+    const afterLine = s.slice(footerIdx).split("\n").slice(1).join(" ").trim();
+    if (afterLine) {
+      s = afterLine;
+    } else {
+      const goalMatch = s.match(/##?\s*一、当前目标\s*\n+([^\n]+)/);
+      if (goalMatch && goalMatch[1]) s = goalMatch[1].trim();
+    }
+  }
+  s = s.replace(/^#+\s*/, "").replace(/\s+/g, " ").trim();
+  return truncateText(s || "（无文本）", 38);
+}
+
+function listHandoffTurns(convId) {
+  const tPath = resolveTranscriptPath(convId);
+  if (!tPath) return [];
+  try {
+    const data = parseTranscriptForHandoff(tPath);
+    return data.turns.map((t) => ({
+      index: t.turnIndex,
+      stepIndex: t.stepIndex,
+      preview: cleanTurnPreview(t.userText)
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function buildHandoffTurnsText(turns, isPartial = false) {
   if (!turns.length) return "";
   let picked = turns;
-  if (turns.length > 18) {
+  if (!isPartial && turns.length > 18) {
     picked = [...turns.slice(0, 3), ...turns.slice(-15)];
   }
   const blocks = [];
@@ -986,7 +1423,7 @@ function buildHandoffTurnsText(turns) {
   for (let i = 0; i < picked.length; i++) {
     const t = picked[i];
     const isRecent = i >= picked.length - 6;
-    const perLimit = isRecent ? 1800 : 900;
+    const perLimit = isPartial ? 4000 : (isRecent ? 1800 : 900);
     const uPart = t.userText ? `用户：${truncateText(t.userText, perLimit)}` : "";
     const aPart = t.aiText ? `助手：${truncateText(t.aiText, perLimit)}` : "";
     const chunk = [uPart, aPart].filter(Boolean).join("\n");
@@ -998,10 +1435,13 @@ function buildHandoffTurnsText(turns) {
   return blocks.join("\n\n---\n\n");
 }
 
-async function runGeminiHandoff({ model, apiKey, transcriptData }) {
+async function runGeminiHandoff({ model, baseUrl = "", apiKey, transcriptData, selectedTurnsLabel = "" }) {
+  const isPartial = Boolean(selectedTurnsLabel);
   const systemPrompt = [
     "你是一位严谨、懂人话的中文 AI 交接单整理助手。",
-    "你的任务是把一段历史对话提炼成可直接贴进新窗口无缝接班的【接续交接单】。",
+    isPartial
+      ? `你的任务是仅基于用户从长对话中精选出的特定几轮对话（${selectedTurnsLabel}），提炼一份可直接贴进新窗口无缝接班的【接续交接单】。严格只总结以下精选内容，不要臆测未提供的前后文。`
+      : "你的任务是把一段历史对话提炼成可直接贴进新窗口无缝接班的【接续交接单】。",
     "严格使用纯中文 Markdown 分五节输出（总字数约 500~1000 字，拒绝空话客套）：",
     "一、当前目标",
     "二、已拍板结论（保留关键数字、技术选型与用户明确偏好）",
@@ -1011,7 +1451,10 @@ async function runGeminiHandoff({ model, apiKey, transcriptData }) {
     "不要输出寒暄、不要伪造未出现的路径或结论，直接输出交接单正文。"
   ].join("\n");
 
-  const parts = ["【对话记录】", buildHandoffTurnsText(transcriptData.turns)];
+  const parts = [
+    isPartial ? `【精选对话记录（${selectedTurnsLabel}）】` : "【对话记录】",
+    buildHandoffTurnsText(transcriptData.turns, isPartial)
+  ];
   if (transcriptData.touchedFiles.length) {
     parts.push("", "【对话中接触过的文件路径】", transcriptData.touchedFiles.map((f) => `- ${f}`).join("\n"));
   }
@@ -1021,6 +1464,59 @@ async function runGeminiHandoff({ model, apiKey, transcriptData }) {
   parts.push("", "请提炼并直接输出【接续交接单】正文。");
 
   const userPrompt = parts.join("\n");
+
+  if (hasCustomBaseUrl(baseUrl)) {
+    const respJson = await postOpenAICompatJson({
+      baseUrl,
+      apiKey,
+      payload: {
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt }
+        ],
+        temperature: 0.2,
+        max_tokens: 2600
+      },
+      timeoutMs: 75000,
+      retries: 1
+    });
+    const text = extractOpenRouterText(respJson).trim();
+    if (!text) throw new Error("模型返回空交接单");
+    return text;
+  }
+
+  if (isOpenRouterModel(model)) {
+    const callOpenRouterHandoff = async (targetModel, effort = "low") => {
+      const respJson = await postOpenRouterJson({
+        apiKey,
+        payload: {
+          model: targetModel,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt }
+          ],
+          temperature: 0.2,
+          max_tokens: 2600,
+          reasoning: { effort, exclude: true }
+        },
+        timeoutMs: 75000,
+        retries: 1
+      });
+      const text = extractOpenRouterText(respJson).trim();
+      if (!text) throw new Error("模型返回空交接单");
+      return text;
+    };
+
+    try {
+      return await callOpenRouterHandoff(HANDOFF_OPENROUTER_MODEL, "low");
+    } catch (err) {
+      const msg = String(err?.message || "");
+      const fallbackModel = model && model !== HANDOFF_OPENROUTER_MODEL ? model : DEFAULT_CONFIG.model;
+      logLine(`openrouter handoff fallback from ${HANDOFF_OPENROUTER_MODEL} to ${fallbackModel}: ${msg}`);
+      return await callOpenRouterHandoff(fallbackModel, "none");
+    }
+  }
 
   const callModel = async (targetModel, thinkingLevel = "MEDIUM") => {
     const generationConfig = { temperature: 0.2 };
@@ -1065,19 +1561,24 @@ function cancelHandoffWatch(convId) {
   }
 }
 
-async function generateHandoffViaApi(client, convId) {
+async function generateHandoffViaApi(client, convId, selectedTurnIndices = null) {
   const cid = sanitizeConvId(convId);
   if (!cid) return;
   cancelHandoffWatch(cid);
 
   if (HANDOFF_IN_FLIGHT.has(cid)) return;
 
+  const pickedNums = Array.isArray(selectedTurnIndices)
+    ? Array.from(new Set(selectedTurnIndices.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 1))).sort((a, b) => a - b)
+    : [];
+
   const job = (async () => {
     const config = loadConfig();
-    const apiKey = readApiKey();
-    if (!apiKey) {
+    const apiKey = readApiKeyForModel(config.model, config.baseUrl);
+    if (!isKeyReadyForConfig(config.model, config.baseUrl)) {
+      const missingMsg = "未配置 API Key，请先在设置面板保存 Key 或切回「本窗趁热写」。";
       pushConvStateToClient(client, cid, {
-        handoff: { status: "error", route: "api", error: "未配置 Gemini API Key，请先在「对话摘要浮卡」设置面板保存 Key 或切回「本窗趁热写」。" }
+        handoff: { status: "error", route: "api", error: missingMsg }
       });
       return;
     }
@@ -1091,22 +1592,67 @@ async function generateHandoffViaApi(client, convId) {
     }
 
     pushConvStateToClient(client, cid, {
-      handoff: { status: "loading", route: "api" }
+      handoff: { status: "loading", route: "api", selectedCount: pickedNums.length }
     });
 
     try {
-      const data = parseTranscriptForHandoff(tPath);
-      if (!data.turns.length) {
+      const fullData = parseTranscriptForHandoff(tPath);
+      if (!fullData.turns.length) {
         pushConvStateToClient(client, cid, {
           handoff: { status: "error", route: "api", error: "对话尚未产生有效问答，无需交接。" }
         });
         return;
       }
-      const rawText = await runGeminiHandoff({ model: config.model, apiKey, transcriptData: data });
+
+      let targetData = fullData;
+      let selectedTurnsLabel = "";
+      if (pickedNums.length > 0) {
+        const pickedSet = new Set(pickedNums);
+        const slicedTurns = fullData.turns.filter((t) => pickedSet.has(t.turnIndex));
+        if (!slicedTurns.length) {
+          pushConvStateToClient(client, cid, {
+            handoff: { status: "error", route: "api", error: "所选轮次已失效，请重新勾选。" }
+          });
+          return;
+        }
+        const slicedFiles = Array.from(new Set(slicedTurns.flatMap((t) => t.touchedFiles || []))).slice(-24);
+        const slicedErrors = Array.from(new Set(slicedTurns.flatMap((t) => t.errorSnippets || []))).slice(-6);
+        targetData = {
+          turns: slicedTurns,
+          touchedFiles: slicedFiles,
+          errorSnippets: slicedErrors
+        };
+        selectedTurnsLabel = slicedTurns.map((t) => `#${t.turnIndex}`).join("、");
+      }
+
+      const rawText = await runGeminiHandoff({
+        model: config.model,
+        baseUrl: config.baseUrl,
+        apiKey,
+        transcriptData: targetData,
+        selectedTurnsLabel
+      });
       const finalText = appendOriginIndexFooter(rawText, cid);
+      const selectedCount = pickedNums.length > 0 ? targetData.turns.length : 0;
+      const scopeLabel = selectedCount > 0 ? `精选 ${selectedCount} 轮` : "全窗口对话";
+      const saved = appendHandoffHistory(cid, {
+        route: "api",
+        scopeLabel,
+        selectedCount,
+        text: finalText
+      });
       broadcastPayload(
         buildPayloadForConv(cid, {
-          handoff: { status: "ready", route: "api", text: finalText, generatedAt: Date.now() }
+          handoffHistory: saved.history,
+          handoff: {
+            status: "ready",
+            id: saved.item.id,
+            route: "api",
+            scopeLabel,
+            text: finalText,
+            generatedAt: saved.item.createdAt,
+            selectedCount
+          }
         })
       );
     } catch (err) {
@@ -1195,7 +1741,7 @@ function findInChatHandoffReply(transcriptPath, baseStepIndex) {
   return latestModel;
 }
 
-function watchInChatHandoff(client, convId, baseStepIndex) {
+function watchInChatHandoff(client, convId, baseStepIndex, selectedCount = 0) {
   const cid = sanitizeConvId(convId);
   if (!cid) return;
   cancelHandoffWatch(cid);
@@ -1210,7 +1756,7 @@ function watchInChatHandoff(client, convId, baseStepIndex) {
   let lastChangedAt = 0;
 
   pushConvStateToClient(client, cid, {
-    handoff: { status: "loading", route: "inchat" }
+    handoff: { status: "loading", route: "inchat", selectedCount }
   });
 
   const timer = setInterval(() => {
@@ -1236,9 +1782,25 @@ function watchInChatHandoff(client, convId, baseStepIndex) {
     if ((reply.done && reply.text.length >= 30) || (stableEnough && reply.text.length >= 60)) {
       cancelHandoffWatch(cid);
       const finalText = appendOriginIndexFooter(reply.text, cid);
+      const scopeLabel = selectedCount > 0 ? `精选 ${selectedCount} 轮` : "全窗口对话";
+      const saved = appendHandoffHistory(cid, {
+        route: "inchat",
+        scopeLabel,
+        selectedCount,
+        text: finalText
+      });
       broadcastPayload(
         buildPayloadForConv(cid, {
-          handoff: { status: "ready", route: "inchat", text: finalText, generatedAt: Date.now() }
+          handoffHistory: saved.history,
+          handoff: {
+            status: "ready",
+            id: saved.item.id,
+            route: "inchat",
+            scopeLabel,
+            text: finalText,
+            generatedAt: saved.item.createdAt,
+            selectedCount
+          }
         })
       );
     }
@@ -1250,12 +1812,14 @@ function watchInChatHandoff(client, convId, baseStepIndex) {
 function buildPayloadForConv(convId, extra = {}) {
   const cid = sanitizeConvId(convId);
   const config = loadConfig();
-  const keyConfigured = Boolean(readApiKey());
+  const keyConfigured = isKeyReadyForConfig(config.model, config.baseUrl);
   const summary = cid ? loadSummary(cid) : null;
-  const handoffMeta = cid ? computeHandoffAdvice(inspectConversationMeta(cid), keyConfigured) : null;
+  const handoffHistory = cid ? loadHandoffHistory(cid) : [];
+  const handoffMeta = cid ? computeHandoffAdvice(inspectConversationMeta(cid), keyConfigured, config.model, config.baseUrl) : null;
   return {
     convId: cid,
     summary,
+    handoffHistory,
     config,
     keyConfigured,
     handoffMeta,
@@ -1314,7 +1878,24 @@ function disposeOnClient(client) {
     });
     client.newDocScriptId = null;
   }
+  client.summaryInjected = false;
   sendCdpEvaluate(client, "try { window.__agySummaryDispose && window.__agySummaryDispose(); } catch {}");
+}
+
+function syncSummaryOnClient(client, enabled) {
+  if (!client || !client.ws || client.ws.readyState !== 1) return;
+  if (enabled) {
+    if (!client.summaryInjected) {
+      const injection = buildInjectionCode();
+      sendCdpEvaluate(client, injection);
+      client.newDocReqId = sendCdpMethod(client, "Page.addScriptToEvaluateOnNewDocument", {
+        source: injection
+      });
+      client.summaryInjected = true;
+    }
+  } else {
+    disposeOnClient(client);
+  }
 }
 
 function disposeAllClientsAndExit() {
@@ -1346,15 +1927,17 @@ function broadcastConfigUpdate() {
     disposeAllClientsAndExit();
     return;
   }
-  const keyConfigured = Boolean(readApiKey());
+  const keyConfigured = isKeyReadyForConfig(config.model, config.baseUrl);
   for (const client of CDP_CLIENTS.values()) {
+    syncSummaryOnClient(client, true);
     const cid = client.activeConvId || "";
     const payload = {
       convId: cid,
       summary: cid ? loadSummary(cid) : null,
+      handoffHistory: cid ? loadHandoffHistory(cid) : [],
       config,
       keyConfigured,
-      handoffMeta: cid ? computeHandoffAdvice(inspectConversationMeta(cid), keyConfigured) : null,
+      handoffMeta: cid ? computeHandoffAdvice(inspectConversationMeta(cid), keyConfigured, config.model, config.baseUrl) : null,
       updating: cid ? IN_FLIGHT.has(cid) : false,
       error: null
     };
@@ -1383,10 +1966,11 @@ async function summarize(convId, mode = "auto", transcriptHint = "") {
       return { skipped: true, reason: "auto_disabled" };
     }
 
-    const apiKey = readApiKey();
-    if (!apiKey) {
+    const apiKey = readApiKeyForModel(config.model, config.baseUrl);
+    if (!isKeyReadyForConfig(config.model, config.baseUrl)) {
       if (mode === "manual") {
-        broadcastPayload(buildPayloadForConv(cid, { updating: false, error: "未配置 Gemini API Key" }));
+        const missingMsg = "未配置 API Key";
+        broadcastPayload(buildPayloadForConv(cid, { updating: false, error: missingMsg }));
       }
       return { skipped: true, reason: "no_key" };
     }
@@ -1450,6 +2034,7 @@ async function summarize(convId, mode = "auto", transcriptHint = "") {
     try {
       const result = await runGeminiSummary({
         model: config.model,
+        baseUrl: config.baseUrl,
         apiKey,
         existingSummary: existing,
         turns: feedTurns,
@@ -1497,7 +2082,7 @@ async function summarize(convId, mode = "auto", transcriptHint = "") {
 async function handleSocketCommand(msg) {
   const cmd = String(msg?.cmd || "").trim();
   if (cmd === "ping") {
-    return { ok: true, pid: process.pid };
+    return { ok: true, pid: process.pid, clients: CDP_CLIENTS.size };
   }
   if (cmd === "disable") {
     disposeAllClientsAndExit();
@@ -1506,7 +2091,7 @@ async function handleSocketCommand(msg) {
   if (cmd === "reload_config") {
     const cfg = loadConfig();
     broadcastConfigUpdate();
-    return { ok: true, config: cfg, keyConfigured: Boolean(readApiKey()) };
+    return { ok: true, config: cfg, keyConfigured: isKeyReadyForConfig(cfg.model, cfg.baseUrl) };
   }
   if (cmd === "stop") {
     const cid = sanitizeConvId(msg.convId);
@@ -1517,19 +2102,48 @@ async function handleSocketCommand(msg) {
     return { ok: true, accepted: Boolean(cid) };
   }
   if (cmd === "test_key") {
-    const apiKey = readApiKey();
-    if (!apiKey) {
-      return { ok: false, message: "尚未保存 Gemini API Key" };
-    }
     const cfg = loadConfig();
     const model = typeof msg.model === "string" && msg.model.trim() ? msg.model.trim() : cfg.model;
+    const rawBaseUrl = typeof msg.baseUrl === "string" ? msg.baseUrl.trim() : cfg.baseUrl;
+    if (rawBaseUrl && !isValidBaseUrlInput(rawBaseUrl)) {
+      return { ok: false, message: "Base URL 需以 http:// 或 https:// 开头", model };
+    }
+    const baseUrl = normalizeBaseUrl(rawBaseUrl);
+    const useCustom = hasCustomBaseUrl(baseUrl);
+    const useOpenRouter = isOpenRouterConfig(model, baseUrl);
+    const apiKey = readApiKeyForModel(model, baseUrl);
+    if (!isKeyReadyForConfig(model, baseUrl)) {
+      return { ok: false, message: "尚未保存 API Key", model };
+    }
     const t0 = Date.now();
     try {
-      await testGeminiConnection({
-        model,
-        apiKey,
-        timeoutMs: 15000
-      });
+      if (useCustom) {
+        const r = await testOpenAICompatConnection({
+          baseUrl,
+          model,
+          apiKey,
+          timeoutMs: 18000
+        });
+        return {
+          ok: true,
+          message: "连通成功",
+          model: r?.model || model,
+          latencyMs: Date.now() - t0
+        };
+      }
+      if (useOpenRouter) {
+        await testOpenRouterConnection({
+          model,
+          apiKey,
+          timeoutMs: 15000
+        });
+      } else {
+        await testGeminiConnection({
+          model,
+          apiKey,
+          timeoutMs: 15000
+        });
+      }
       return {
         ok: true,
         message: "连通成功",
@@ -1539,7 +2153,7 @@ async function handleSocketCommand(msg) {
     } catch (err) {
       return {
         ok: false,
-        message: err?.message || "连接 Gemini 失败",
+        message: err?.message || (useOpenRouter ? "连接 OpenRouter 失败" : "连接模型接口失败"),
         model,
         latencyMs: Date.now() - t0
       };
@@ -1641,17 +2255,25 @@ function handleBridgeMessage(client, payloadStr) {
     broadcastConfigUpdate();
   } else if (action === "handoffPrepare") {
     if (!cid) return;
-    pushConvStateToClient(client, cid);
+    pushConvStateToClient(client, cid, { handoffTurns: listHandoffTurns(cid) });
   } else if (action === "handoffApi") {
     if (!cid) return;
-    void generateHandoffViaApi(client, cid);
+    const selectedTurnIndices = Array.isArray(req.selectedTurnIndices) ? req.selectedTurnIndices : null;
+    void generateHandoffViaApi(client, cid, selectedTurnIndices);
   } else if (action === "handoffWatchInChat") {
     if (!cid) return;
-    watchInChatHandoff(client, cid, req.baseStepIndex);
+    watchInChatHandoff(client, cid, req.baseStepIndex, Number(req.selectedCount) || 0);
   } else if (action === "handoffCancel") {
     if (!cid) return;
     cancelHandoffWatch(cid);
     pushConvStateToClient(client, cid, { handoff: { status: "idle" } });
+  } else if (action === "handoffSaveEdit") {
+    if (!cid) return;
+    updateHandoffHistoryItem(cid, req.id, req.text);
+  } else if (action === "handoffDelete") {
+    if (!cid) return;
+    const nextHistory = deleteHandoffHistoryItem(cid, req.id);
+    broadcastPayload(buildPayloadForConv(cid, { handoffHistory: nextHistory }));
   }
 }
 
@@ -1671,6 +2293,7 @@ function attachCdpTarget(target) {
     url: target.url || "",
     nextId: 1,
     activeConvId: "",
+    summaryInjected: false,
     newDocReqId: null,
     newDocScriptId: null
   };
@@ -1689,15 +2312,7 @@ function attachCdpTarget(target) {
       sendCdpMethod(client, "Runtime.addBinding", { name: "__agySummaryBridge" });
 
       const cfg = loadConfig();
-      if (cfg.enabled !== false) {
-        const injection = buildInjectionCode();
-        sendCdpEvaluate(client, injection);
-        client.newDocReqId = sendCdpMethod(client, "Page.addScriptToEvaluateOnNewDocument", {
-          source: injection
-        });
-      } else {
-        disposeOnClient(client);
-      }
+      syncSummaryOnClient(client, cfg.enabled !== false);
     } catch {}
   });
 
@@ -1820,6 +2435,7 @@ function shutdown() {
 async function main() {
   ensureDir(DATA_DIR);
   ensureDir(SUMMARIES_DIR);
+  ensureDir(HANDOFFS_DIR);
 
   const alreadyRunning = await pingExistingSocket();
   if (alreadyRunning) {
@@ -1829,8 +2445,7 @@ async function main() {
   if (!fs.existsSync(CONFIG_PATH)) {
     saveConfig(DEFAULT_CONFIG);
   }
-  const cfg = loadConfig();
-  if (cfg.enabled === false) {
+  if (!isDaemonNeeded()) {
     process.exit(0);
   }
 
